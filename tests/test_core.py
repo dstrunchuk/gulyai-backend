@@ -1,5 +1,5 @@
 """Offline integration tests: actual FastAPI endpoints, in-memory DB, fake Telegram delivery."""
-import os, sys, unittest, time, json, hmac, hashlib, asyncio
+import os, sys, unittest, time, json, hmac, hashlib, asyncio, uuid
 from datetime import datetime,timezone,timedelta
 from pathlib import Path
 from urllib.parse import urlencode
@@ -24,10 +24,12 @@ def signed(uid,ts=None,username="tester"):
 def hdr(uid):return {"X-Telegram-Init-Data":signed(uid)}
 
 class Table:
-    def __init__(self,rows):self.rows=rows;self.filters=[];self.op="select";self.cols="*";self.maximum=None;self.data=None
+    def __init__(self,rows,name):self.name=name;self.rows=rows;self.filters=[];self.op="select";self.cols="*";self.maximum=None;self.data=None
     def select(self,cols="*",count=None):self.cols=cols;return self
     def update(self,data):self.op="update";self.data=data;return self
     def insert(self,data):self.op="insert";self.data=data;return self
+    def upsert(self,data,on_conflict="chat_id"):self.op="upsert";self.data=data;self.conflict=on_conflict.split(",");return self
+    def in_(self,k,v):self.filters.append(lambda r:str(r.get(k)) in [str(x) for x in v]);return self
     def delete(self):self.op="delete";return self
     def eq(self,k,v):self.filters.append(lambda r: str(r.get(k))==str(v));return self
     def neq(self,k,v):self.filters.append(lambda r: str(r.get(k))!=str(v));return self
@@ -37,6 +39,7 @@ class Table:
             for k,op,v in pieces:
                 value=row.get(k)
                 if op=="is" and v=="null" and value is None:return True
+                if op=="eq" and str(value)==v:return True
                 if value is None:continue
                 if op=="gte" and str(value)>=v:return True
                 if op=="lt" and str(value)<v:return True
@@ -54,7 +57,13 @@ class Table:
         matched=[r for r in self.rows if all(f(r) for f in self.filters)]
         count=len(matched)
         if self.maximum is not None:matched=matched[:self.maximum]
-        if self.op=="insert":self.rows.append(self.data);matched=[self.data]
+        if self.op=="insert":
+            if self.name=="gulyai_reports":self.data.update(id=str(uuid.uuid4()),status="pending",created_at=datetime.now(timezone.utc).isoformat())
+            self.rows.append(self.data);matched=[self.data]
+        elif self.op=="upsert":
+            existing=next((r for r in self.rows if all(r.get(k)==self.data.get(k) for k in self.conflict)),None)
+            if existing is None:self.rows.append(self.data);matched=[self.data]
+            else:existing.update(self.data);matched=[existing]
         elif self.op=="update":
             for r in matched:r.update(self.data)
         elif self.op=="delete":
@@ -63,8 +72,8 @@ class Table:
         return SimpleNamespace(data=[r.copy() for r in matched],count=count)
 
 class DB:
-    def __init__(self):self.rows={"users":[],"gulyai_metrics":[{"name":"profiles_created_min","value":281}]}
-    def table(self,name):return Table(self.rows[name])
+    def __init__(self):self.rows={"users":[],"gulyai_metrics":[{"name":"profiles_created_min","value":281}],"gulyai_moderation":[],"gulyai_reports":[],"gulyai_blocks":[],"gulyai_plans":[]}
+    def table(self,name):return Table(self.rows[name],name)
 
 class Core(unittest.TestCase):
     def setUp(self):
@@ -148,6 +157,40 @@ class Core(unittest.TestCase):
         self.db.rows["users"]=[{"chat_id":"3","created_at":"2025-01-01T00:00:00+00:00","last_online_date":None}]
         asyncio.run(bg.purge_expired(self.db,main.telegram_send,datetime.now(timezone.utc)))
         self.assertEqual(len(self.db.rows["users"]),1)
+    def test_report_hide_and_manual_ban(self):
+        self.register(1,"Дима");self.register(2,"Марта");self.online(1);self.online(2)
+        report=self.client.post("/api/report",headers=hdr(1),json={"target":"2","reason":"Спам","hide":False})
+        self.assertEqual(report.status_code,200,report.text)
+        self.assertEqual(self.db.rows["gulyai_reports"][0]["status"],"pending")
+        self.assertFalse(self.db.rows["gulyai_moderation"])
+        self.assertEqual(len(self.client.get("/api/people",headers=hdr(1)).json()),1)
+        self.assertEqual(self.client.post("/api/report",headers=hdr(1),json={"target":"2","reason":"Спам"}).status_code,409)
+        self.client.post("/api/hide",headers=hdr(1),json={"target":"2"})
+        self.assertEqual(self.client.get("/api/people",headers=hdr(1)).json(),[])
+        self.assertEqual(self.client.get("/api/people",headers=hdr(2)).json(),[])
+        self.client.post("/api/unhide",headers=hdr(1),json={"target":"2"})
+        self.assertEqual(len(self.client.get("/api/people",headers=hdr(1)).json()),1)
+        self.db.rows["gulyai_moderation"].append({"chat_id":"2","permanent":True,"warning_count":1})
+        self.assertEqual(self.client.get("/api/people",headers=hdr(1)).json(),[])
+        self.assertEqual(self.client.get("/api/people",headers=hdr(2)).status_code,403)
+        self.assertTrue(self.client.get("/api/me",headers=hdr(2)).json()["restricted"])
+    def test_plans_and_overlap(self):
+        self.register(1,"Дима");self.register(2,"Марта");self.register(3,"Далеко")
+        start=datetime.now(timezone.utc)+timedelta(hours=2)
+        def plan(uid,point,offset):
+            payload={"starts_at":(start+timedelta(minutes=offset)).isoformat(),"duration":2,"activity":"Кофе","note":"Центр","latitude":point[0],"longitude":point[1],"timezone":"Europe/Minsk"}
+            response=self.client.post("/api/plans",headers=hdr(uid),json=payload)
+            self.assertEqual(response.status_code,200,response.text)
+            return response.json()["plan"]
+        a=plan(1,(52.09,23.69),0);plan(2,(52.091,23.691),30);plan(3,(53.90,27.56),0)
+        self.assertNotIn("latitude",a)
+        rows=self.client.get("/api/plans/people",headers=hdr(1)).json()
+        self.assertEqual(len(rows),1)
+        self.assertEqual(rows[0]["chat_id"],"2")
+        self.assertNotIn("latitude",rows[0]);self.assertEqual(rows[0]["plan"]["note"],"Центр")
+        self.assertEqual(self.client.post("/api/plans/invite",headers=hdr(1),json={"to":"2"}).status_code,200)
+        self.client.post("/api/plans/cancel",headers=hdr(2),json={})
+        self.assertEqual(self.client.get("/api/plans/people",headers=hdr(1)).json(),[])
     def test_support_authenticated_and_throttled(self):
         self.assertEqual(self.client.post("/api/support",json={"message":"Вопрос"}).status_code,401)
         result=self.client.post("/api/support",headers=hdr(1),json={"message":"Вопрос"})

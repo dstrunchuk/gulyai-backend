@@ -7,6 +7,7 @@ from datetime import datetime, timezone, timedelta
 from functools import lru_cache
 from domain import distance, active_condition, expired_condition
 from cloudinary_utils import remove_photo
+from safety import banned_ids,missing_table
 from timezonefinder import TimezoneFinder
 from zoneinfo import ZoneInfo
 log=logging.getLogger("gulyai")
@@ -39,7 +40,11 @@ async def notices(db,send,now):
     if not online and not previous:return
     # ponytail: existing time windows and one scheduler instance, bounded pilot audience.
     candidates=db.table("users").select(cols+",last_notify_date,last_summary_sent").or_(active_condition(now)).not_.is_("latitude","null").not_.is_("longitude","null").limit(1000).execute().data
+    banned=banned_ids(db,[r["chat_id"] for r in candidates]+[r["chat_id"] for r in online]+[r["chat_id"] for r in previous])
+    online=[r for r in online if str(r["chat_id"]) not in banned]
+    previous=[r for r in previous if str(r["chat_id"]) not in banned]
     for row in candidates:
+        if str(row["chat_id"]) in banned:continue
         local=local_time(row,now);hour=local.hour
         if online and (10<=hour<20 if local.weekday()==6 else 17<=hour<23) and row.get("last_notify_date")!=today and nearby(row,online):
             try:
@@ -71,10 +76,29 @@ async def purge_expired(db,send,now):
     for row in rows:
         removed=db.table("users").delete().eq("chat_id",str(row["chat_id"])).lt("created_at",cutoff).or_(forgot).execute().data
         if removed:
+            try:db.table("gulyai_plans").delete().eq("chat_id",str(row["chat_id"])).execute()
+            except Exception as exc:
+                if not missing_table(exc):log.warning("Не удалось удалить старый план")
             remove_photo(row.get("photo_url"))
             try:await send(row["chat_id"],"Анкета удалена после 30 дней без активности. Захочешь гулять — создай новую в Gulyai.")
             except Exception:pass
     log.info("30-day cleanup candidates=%s",len(rows))
+
+async def plan_reminders(db,send,now):
+    try:
+        rows=db.table("gulyai_plans").select("chat_id,starts_at,ends_at,activity").eq("reminder_sent",False).lte("starts_at",(now+timedelta(minutes=30)).isoformat()).gte("starts_at",(now-timedelta(minutes=10)).isoformat()).gt("ends_at",now.isoformat()).limit(200).execute().data
+    except Exception as exc:
+        if missing_table(exc):return
+        raise
+    banned=banned_ids(db,[r["chat_id"] for r in rows])
+    for row in rows:
+        if str(row["chat_id"]) in banned:continue
+        try:
+            await send(row["chat_id"],f"🗓️ Приближается запланированная прогулка · {row['activity']}. Открой Gulyai, если всё в силе.")
+            db.table("gulyai_plans").update({"reminder_sent":True}).eq("chat_id",str(row["chat_id"])).eq("starts_at",row["starts_at"]).execute()
+        except Exception:pass
+    # Plans are not history: delete only completed plans after 24 hours.
+    db.table("gulyai_plans").delete().lt("ends_at",(now-timedelta(days=1)).isoformat()).execute()
 
 async def background_loop(database,send):
     last_purge=None
@@ -84,6 +108,7 @@ async def background_loop(database,send):
             db=database()
             await expire(db,send,int(now.timestamp()*1000))
             await notices(db,send,now)
+            await plan_reminders(db,send,now)
             if os.getenv("GULYAI_PURGE_OLD_PROFILES","0")=="1" and last_purge != now.date():
                 await purge_expired(db,send,now)
                 last_purge=now.date()
