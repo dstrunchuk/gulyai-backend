@@ -262,6 +262,7 @@ class Meet(BaseModel):
 
 # ponytail: in-process pilot throttling, one Railway worker; durable DB limits for multiple instances.
 recent={}
+_support_recent={}
 @app.post("/api/send-meet-request")
 async def send_meet(data:Meet,user=Depends(actor),db=Depends(database)):
     uid=str(user["id"]);require_id(user,data.sender)
@@ -289,6 +290,28 @@ async def send_meet(data:Meet,user=Depends(actor),db=Depends(database)):
     event("invitation_sent",uid)
     try: await telegram_send(uid,"✅ Приглашение отправлено!")
     except Exception: pass
+    return {"ok":True}
+
+class SupportMessage(BaseModel):
+    message: str=Field(min_length=1,max_length=1200)
+
+@app.post("/api/support")
+async def support_message(data:SupportMessage,user=Depends(actor)):
+    uid=str(user["id"])
+    message=valid_text(data.message,1200,"вопрос",True)
+    now=time.monotonic()
+    for k,v in list(_support_recent.items()):
+        if now-v>300:_support_recent.pop(k,None)
+    if uid in _support_recent:
+        raise HTTPException(429,"Вопрос уже отправлен недавно. Подожди ответа.")
+    _support_recent[uid]=now
+    name=str(user.get("first_name") or "Пользователь").replace("\n"," ").replace("\r"," ")[:80]
+    admin_id=os.getenv("ADMIN_ID","987664835")
+    try:
+        await telegram_send(admin_id,f"Запрос Gulyai\nID: {uid}\nПользователь: {name}\n\n{message}")
+    except Exception:
+        _support_recent.pop(uid,None)
+        raise HTTPException(502,"Не удалось отправить вопрос. Попробуй позже.")
     return {"ok":True}
 
 @app.get("/api/stats")

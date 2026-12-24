@@ -68,7 +68,7 @@ class DB:
 
 class Core(unittest.TestCase):
     def setUp(self):
-        self.db=DB();self.sent=[];main.recent.clear()
+        self.db=DB();self.sent=[];main.recent.clear();main._support_recent.clear()
         main.app.dependency_overrides[main.database]=lambda:self.db
         self.old_send=main.telegram_send
         async def send(uid,text,markup=None):self.sent.append((str(uid),text,markup));return {}
@@ -148,6 +148,12 @@ class Core(unittest.TestCase):
         self.db.rows["users"]=[{"chat_id":"3","created_at":"2025-01-01T00:00:00+00:00","last_online_date":None}]
         asyncio.run(bg.purge_expired(self.db,main.telegram_send,datetime.now(timezone.utc)))
         self.assertEqual(len(self.db.rows["users"]),1)
+    def test_support_authenticated_and_throttled(self):
+        self.assertEqual(self.client.post("/api/support",json={"message":"Вопрос"}).status_code,401)
+        result=self.client.post("/api/support",headers=hdr(1),json={"message":"Вопрос"})
+        self.assertEqual(result.status_code,200,result.text)
+        self.assertIn("Запрос Gulyai\nID: 1\n",self.sent[0][1])
+        self.assertEqual(self.client.post("/api/support",headers=hdr(1),json={"message":"Ещё"}).status_code,429)
     def test_no_broadcast_without_secret(self):
         os.environ.pop("BROADCAST_SECRET",None)
         self.assertEqual(self.client.post("/api/text",headers={"Authorization":"Bearer None"},json={"message":"test"}).status_code,403)
