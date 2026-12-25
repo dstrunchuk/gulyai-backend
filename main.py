@@ -17,7 +17,7 @@ import httpx
 from supabase import create_client
 from security import verify_init_data
 from invite_sign import create_invite, verify_invite
-from domain import ACTIVITIES, VIBES, RADII, coordinates, distance, is_online, public_profile, own_profile, is_expired, active_condition
+from domain import ACTIVITIES, VIBES, RADII, coordinates, distance, is_online, public_profile, own_profile, is_expired, active_condition, can_meet
 from cloudinary_utils import upload_photo, remove_photo
 from background_tasks import background_loop
 from safety import sanction, sanctioned, hidden_ids, banned_ids, missing_table
@@ -61,10 +61,6 @@ def get_user(db, chat_id):
     if row is None:
         raise HTTPException(404,"Анкета не найдена")
     return row
-
-def can_meet(row):
-    try: return int(row.get("age",0)) >= 18
-    except (ValueError, TypeError): return False
 
 def valid_text(s, max_len, title, required=False):
     s = s.strip()
@@ -198,6 +194,7 @@ class ProfileUpdate(BaseModel):
     vibe: str|None=None
     status: str|None=None
     status_duration: int|None=None
+    nearby_radius_m: int|None=None
     latitude: float|None=None
     longitude: float|None=None
     address: str|None=None
@@ -210,6 +207,9 @@ def update_profile(data:ProfileUpdate,user=Depends(active_actor),db=Depends(data
     uid=str(user["id"]);require_id(user,data.chat_id)
     row=get_user(db,uid);updates={}
     if is_expired(row): raise HTTPException(409,"Анкета неактивна более 30 дней. Заполни её снова.")
+    if data.nearby_radius_m is not None:
+        if data.nearby_radius_m not in RADII: raise HTTPException(422,"Некорректный радиус")
+        updates["nearby_radius_m"]=data.nearby_radius_m
     if data.activity is not None: updates["activity"]=valid_activity(data.activity)
     if data.vibe is not None: updates["vibe"]=valid_vibe(data.vibe)
     if data.address is not None: updates["address"]=valid_text(data.address,100,"город и район",True)
@@ -238,6 +238,7 @@ def delete_profile(user=Depends(actor),db=Depends(database)):
         try:
             db.table("gulyai_plans").delete().eq("chat_id",str(user["id"])).execute()
             db.table("gulyai_blocks").delete().eq("owner",str(user["id"])).execute()
+            db.table("gulyai_nearby_alerts").delete().eq("chat_id",str(user["id"])).execute()
         except Exception as exc:
             if not missing_table(exc):raise
         db.table("users").delete().eq("chat_id",str(user["id"])).execute()

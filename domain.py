@@ -50,6 +50,10 @@ def is_online(row, now=None):
     except (TypeError, ValueError):
         return False
 
+def can_meet(row):
+    try: return int(row.get("age",0)) >= 18
+    except (ValueError, TypeError): return False
+
 def public_profile(row, metres=None):
     # Intentionally never return exact coordinates, street, private status timestamps or raw DB fields.
     return {
@@ -65,4 +69,5 @@ def public_profile(row, metres=None):
 def own_profile(row):
     return {**public_profile(row), "address": (row.get("address") or "").strip(),
         "online_until":row.get("online_until"), "status_duration":row.get("status_duration"),
+        "nearby_radius_m":row.get("nearby_radius_m") or 5000,
         "expires_at":expires_at(row).isoformat() if expires_at(row) else None}

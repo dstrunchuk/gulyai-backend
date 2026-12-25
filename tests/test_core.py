@@ -72,7 +72,7 @@ class Table:
         return SimpleNamespace(data=[r.copy() for r in matched],count=count)
 
 class DB:
-    def __init__(self):self.rows={"users":[],"gulyai_metrics":[{"name":"profiles_created_min","value":281}],"gulyai_moderation":[],"gulyai_reports":[],"gulyai_blocks":[],"gulyai_plans":[]}
+    def __init__(self):self.rows={"users":[],"gulyai_metrics":[{"name":"profiles_created_min","value":281}],"gulyai_moderation":[],"gulyai_reports":[],"gulyai_blocks":[],"gulyai_plans":[],"gulyai_nearby_alerts":[]}
     def table(self,name):return Table(self.rows[name],name)
 
 class Core(unittest.TestCase):
@@ -139,7 +139,7 @@ class Core(unittest.TestCase):
     def test_notifications_and_cleanup(self):
         moment=datetime(2026,12,24,18,0,tzinfo=timezone.utc)
         def row(uid,created,last,online=False):
-            return {"chat_id":str(uid),"created_at":created.isoformat(),"last_online_date":last.date().isoformat() if last else None,"status":"online" if online else "offline","online_until":int(moment.timestamp()*1000)+3600000 if online else None,"latitude":52.09,"longitude":23.69,"photo_url":None}
+            return {"chat_id":str(uid),"created_at":created.isoformat(),"last_online_date":last.date().isoformat() if last else None,"age":28,"status":"online" if online else "offline","online_until":int(moment.timestamp()*1000)+3600000 if online else None,"latitude":52.09,"longitude":23.69,"photo_url":None}
         self.db.rows["users"]=[row(1,moment-timedelta(days=45),moment,True),row(2,moment-timedelta(days=40),moment-timedelta(days=1)),row(3,moment-timedelta(days=40),moment-timedelta(days=31))]
         old=bg.local_time; bg.local_time=lambda user,now:now
         try:
@@ -152,6 +152,56 @@ class Core(unittest.TestCase):
             self.assertEqual(self.sent[-1][0],"3")
             self.assertEqual(self.db.rows["gulyai_metrics"][0]["value"],281)
         finally:bg.local_time=old
+    def test_smart_notifications_closed_app(self):
+        moment=datetime(2026,12,24,10,0,tzinfo=timezone.utc)
+        end=int(moment.timestamp()*1000)+3600000
+        def row(uid,online=True,lat=52.09,lon=23.69,radius=500):
+            return {"chat_id":str(uid),"age":28,"created_at":moment.isoformat(),"last_online_date":moment.date().isoformat(),
+                    "status":"online" if online else "offline","online_until":end if online else None,
+                    "nearby_radius_m":radius,"latitude":lat,"longitude":lon}
+        self.db.rows["users"]=[row(1),row(2,False)]
+        old=bg.local_time;bg.local_time=lambda user,now:now
+        try:
+            # Nobody nearby yet. There is no running Mini App or client connection.
+            asyncio.run(bg.notices(self.db,main.telegram_send,moment))
+            self.assertEqual(self.sent,[])
+            self.db.rows["users"][1].update(status="online",online_until=end)
+            self.db.rows["users"].append(row(3,lat=52.11))
+            self.db.rows["users"].append(row(4))
+            self.db.rows["gulyai_blocks"]=[{"owner":"4","target":"1"}]
+            self.db.rows["users"].append(row(5))
+            self.db.rows["gulyai_moderation"]=[{"chat_id":"5","permanent":True}]
+            asyncio.run(bg.notices(self.db,main.telegram_send,moment+timedelta(minutes=10)))
+            first=[x for x in self.sent if x[0]=="1"]
+            self.assertEqual(len(first),1)
+            self.assertTrue(first[0][2]["inline_keyboard"][0][0]["web_app"]["url"].startswith("https://"))
+            state=next(x for x in self.db.rows["gulyai_nearby_alerts"] if x["chat_id"]=="1")
+            self.assertEqual(state["seen"],["2"])
+            # Durable state prevents duplicates after repeated scans, including restarts.
+            asyncio.run(bg.notices(self.db,main.telegram_send,moment+timedelta(minutes=20)))
+            self.assertEqual(len([x for x in self.sent if x[0]=="1"]),1)
+            # Another eligible nearby person appears later; receiver gets one new digest.
+            self.db.rows["users"].append(row(6))
+            asyncio.run(bg.notices(self.db,main.telegram_send,moment+timedelta(minutes=30)))
+            self.assertEqual(len([x for x in self.sent if x[0]=="1"]),2)
+            self.assertEqual(state["seen"],["2","6"])
+            # Ending the session prevents further immediate alerts.
+            self.db.rows["users"][0].update(status="offline",online_until=None)
+            self.db.rows["users"].append(row(7))
+            asyncio.run(bg.notices(self.db,main.telegram_send,moment+timedelta(minutes=40)))
+            self.assertEqual(len([x for x in self.sent if x[0]=="1"]),2)
+            self.db.rows["users"][0].update(status="online",online_until=end)
+            asyncio.run(bg.notices(self.db,main.telegram_send,moment+timedelta(hours=1,minutes=1)))
+            self.assertEqual(len([x for x in self.sent if x[0]=="1"]),2)
+        finally:bg.local_time=old
+
+    def test_notification_radius(self):
+        self.register(1,"Дима");self.online(1)
+        r=self.client.post("/api/update-profile",headers=hdr(1),json={"nearby_radius_m":2000})
+        self.assertEqual(r.status_code,200,r.text);self.assertEqual(r.json()["profile"]["nearby_radius_m"],2000)
+        self.assertEqual(self.client.get("/api/me",headers=hdr(1)).json()["profile"]["nearby_radius_m"],2000)
+        self.assertEqual(self.client.post("/api/update-profile",headers=hdr(1),json={"nearby_radius_m":100000}).status_code,422)
+
     def test_no_cleanup_without_counter(self):
         self.db.rows["gulyai_metrics"]=[]
         self.db.rows["users"]=[{"chat_id":"3","created_at":"2025-01-01T00:00:00+00:00","last_online_date":None}]
